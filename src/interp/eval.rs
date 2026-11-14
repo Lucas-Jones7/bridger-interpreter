@@ -30,6 +30,7 @@
 use super::Interpreter;
 use super::{Control, Env, Value};
 use crate::ast::Expr;
+use crate::relations::engine::named_holes;
 
 impl Interpreter {
     /// Evaluate `e` in environment `env`.
@@ -388,6 +389,17 @@ impl Interpreter {
 
                 let closure = match self.eval_expr(callee, env)? {
                     Value::Closure(c) => c,
+                    Value::Relation(name) => {
+                        let q = crate::ast::Query {
+                            name,
+                            args: args
+                                .iter()
+                                .map(|a| crate::ast::QArg::Expr(a.clone()))
+                                .collect(),
+                        };
+                        let sols = self.solutions(&q, *span, env)?;
+                        return Ok(Value::Bool(!sols.is_empty()));
+                    }
                     other => {
                         return Err(RuntimeError::NotAFunction {
                             found: type_of(&other),
@@ -437,8 +449,82 @@ impl Interpreter {
             }
 
             // ---- M6: relations (queries go through `self.solutions`, engine.rs) ----
-            Expr::Relation(..) => todo_m6!("E-Add / E-Clear / E-Solutions / E-Query"),
-            Expr::ForQuery(..) => todo_m6!("E-ForQuery (iterate a query's solutions)"),
+            Expr::Relation(rel, span) => {
+                use crate::ast::{QArg, Rel};
+                match rel {
+                    Rel::Add(q) => {
+                        if self.materializing {
+                            return Err(crate::interp::RuntimeError::QueryInFilter { span: *span }.into());
+                        }
+                        let arity = self.relation_arity(&q.name, *span, env)?;
+                        let mut tuple = Vec::with_capacity(q.args.len());
+                        let mut hole = false;
+                        for a in &q.args {
+                            match a {
+                                QArg::Expr(x) => tuple.push(self.eval_expr(x, env)?),
+                                QArg::Hole(_) => hole = true,
+                            }
+                        }
+                        if q.args.len() != arity {
+                            return Err(crate::interp::RuntimeError::ArityMismatch {
+                                expected: arity,
+                                found: q.args.len(),
+                                span: *span,
+                            }
+                            .into());
+                        }
+                        if hole {
+                            return Err(crate::interp::RuntimeError::HoleInAdd { span: *span }.into());
+                        }
+                        self.db.add(&q.name, tuple);
+                        Ok(Value::Unit)
+                    }
+                    Rel::Clear(name) => {
+                        if self.materializing {
+                            return Err(crate::interp::RuntimeError::QueryInFilter { span: *span }.into());
+                        }
+                        self.relation_arity(name, *span, env)?;
+                        self.db.clear(name);
+                        Ok(Value::Unit)
+                    }
+                    Rel::Solutions(q) => {
+                        let sols = self.solutions(q, *span, env)?;
+                        let holes = named_holes(q);
+                        let pick = |s: &crate::relations::Subst, h: &String| {
+                            s.get(h).cloned().unwrap_or(Value::Unit)
+                        };
+                        let items: Vec<Value> = sols
+                            .iter()
+                            .map(|s| match holes.len() {
+                                0 => Value::Unit,
+                                1 => pick(s, &holes[0]),
+                                _ => Value::Tuple(
+                                    holes.iter().map(|h| pick(s, h)).collect::<Vec<_>>().into(),
+                                ),
+                            })
+                            .collect();
+                        Ok(Value::List(items.into()))
+                    }
+                    Rel::Query(q) => {
+                        let sols = self.solutions(q, *span, env)?;
+                        Ok(Value::Bool(!sols.is_empty()))
+                    }
+                }
+            }
+            Expr::ForQuery(q, body, span) => {
+                let sols = self.solutions(q, *span, env)?;
+                let holes = named_holes(q);
+                for s in &sols {
+                    let mut loop_env = env.clone();
+                    for h in &holes {
+                        if let Some(v) = s.get(h) {
+                            loop_env = loop_env.extend(h.clone(), v.clone());
+                        }
+                    }
+                    self.eval_expr(body, &loop_env)?;
+                }
+                Ok(Value::Unit)
+            }
 
             // ---- M7: algebraic data types ----
             Expr::Ctor(..) => todo_m7!("E-Ctor"),

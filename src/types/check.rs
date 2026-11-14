@@ -30,7 +30,8 @@
 
 use super::{Checker, Ctx, TyError, MAX_NESTING};
 use crate::ast::{
-    BinOp, Decl, Expr, Generics, Lit, Name, Param, Rule, Span, Stmt, TraitRef, Ty, TyKind, UnOp,
+    BinOp, Decl, Expr, Generics, Lit, Name, Param, QArg, Query, Rel, Rule, Span, Stmt, Term as RuleTerm,
+    TraitRef, Ty, TyKind, UnOp,
 };
 use std::collections::HashMap;
 
@@ -105,6 +106,11 @@ impl Checker {
                     r?
                 } else if let Some(Decl::Fn(g, ps, ret, _)) = self.decl(x).cloned() {
                     self.instantiate(&g, &ps, &ret, *span)
+                } else if let Some(Decl::Relation(_)) = self.decl(x) {
+                    return Err(TyError::RelationNotAValue {
+                        name: x.clone(),
+                        span: *span,
+                    });
                 } else if let Some(t) = self.native_fn_type(x, *span) {
                     t
                 } else {
@@ -383,6 +389,16 @@ impl Checker {
                 self.finish(Ty::func(ptys, ret), expected, *span)
             }
             Expr::Call(f, args, span) => {
+                if let Expr::Var(n, _) = &**f {
+                    if ctx.lookup(n).is_none() && matches!(self.decl(n), Some(Decl::Relation(_))) {
+                        let q = Query {
+                            name: n.clone(),
+                            args: args.iter().map(|a| QArg::Expr(a.clone())).collect(),
+                        };
+                        self.check_query(&q, ctx, *span, false)?;
+                        return self.finish(Ty::bool(), expected, *span);
+                    }
+                }
                 let (fty, bounds) = self.check_callee(f, ctx)?;
                 let name = match &**f {
                     Expr::Var(n, _) => n.clone(),
@@ -424,8 +440,38 @@ impl Checker {
             }
 
             // ---- M6: relations ----
-            Expr::Relation(..) => todo_m6!("T-Add / T-Clear / T-Solutions / T-Query"),
-            Expr::ForQuery(..) => todo_m6!("T-ForQuery"),
+            Expr::Relation(rel, span) => match rel {
+                Rel::Add(q) => {
+                    self.check_query(q, ctx, *span, true)?;
+                    self.finish(Ty::unit(), expected, *span)
+                }
+                Rel::Clear(name) => {
+                    self.relation_columns(name, ctx, *span)?;
+                    self.finish(Ty::unit(), expected, *span)
+                }
+                Rel::Query(q) => {
+                    self.check_query(q, ctx, *span, false)?;
+                    self.finish(Ty::bool(), expected, *span)
+                }
+                Rel::Solutions(q) => {
+                    let holes = self.check_query(q, ctx, *span, false)?;
+                    let elem = match holes.len() {
+                        0 => Ty::unit(),
+                        1 => holes[0].1.clone(),
+                        _ => Ty::tuple(holes.iter().map(|h| h.1.clone()).collect()),
+                    };
+                    self.finish(Ty::list(elem), expected, *span)
+                }
+            },
+            Expr::ForQuery(q, body, span) => {
+                let holes = self.check_query(q, ctx, *span, false)?;
+                let mut inner = ctx.clone();
+                for (x, t) in holes {
+                    inner = inner.extend(x, t);
+                }
+                self.check_expr(body, &inner, Some(&Ty::unit()))?;
+                self.finish(Ty::unit(), expected, *span)
+            }
 
             // ---- M7: algebraic data types ----
             Expr::Ctor(..) => todo_m7!("T-Con"),
@@ -490,7 +536,55 @@ impl Checker {
         self.solve(id, ty.clone());
         Ok(())
     }
+    
+    fn relation_columns(&self, name: &Name, ctx: &Ctx, span: Span) -> Result<Vec<Ty>, TyError> {
+        if ctx.lookup(name).is_some() {
+            return Err(TyError::NotARelation { name: name.clone(), span });
+        }
+        match self.decl(name) {
+            Some(Decl::Relation(tys)) => Ok(tys.clone()),
+            Some(_) => Err(TyError::NotARelation { name: name.clone(), span }),
+            None if crate::interp::prelude::native_names().any(|n| n == name) => {
+                Err(TyError::NotARelation { name: name.clone(), span })
+            }
+            None => Err(TyError::UndeclaredRelation { name: name.clone(), span }),
+        }
+    }
 
+    fn check_query(
+        &mut self,
+        q: &Query,
+        ctx: &Ctx,
+        span: Span,
+        add: bool,
+    ) -> Result<Vec<(Name, Ty)>, TyError> {
+        let cols = self.relation_columns(&q.name, ctx, span)?;
+        if q.args.len() != cols.len() {
+            return Err(TyError::ArityMismatch {
+                callee: q.name.clone(),
+                expected: cols.len(),
+                found: q.args.len(),
+                span,
+            });
+        }
+        if add && q.args.iter().any(|a| matches!(a, QArg::Hole(_))) {
+            return Err(TyError::HoleInAdd { span });
+        }
+        let mut holes: Vec<(Name, Ty)> = Vec::new();
+        for (a, col) in q.args.iter().zip(&cols) {
+            match a {
+                QArg::Expr(e) => {
+                    self.check_expr(e, ctx, Some(col))?;
+                }
+                QArg::Hole(Some(x)) => match holes.iter().find(|h| &h.0 == x).map(|h| h.1.clone()) {
+                    Some(prev) => self.unify(col, &prev, span)?,
+                    None => holes.push((x.clone(), col.clone())),
+                },
+                QArg::Hole(None) => {}
+            }
+        }
+        Ok(holes)
+    }
     /// Type-check one rule (Appendix D, "Relations"): bind each generator's
     /// logic variables at their relation's column types, check the head's
     /// terms against the head relation's columns, and check every filter
@@ -498,8 +592,89 @@ impl Checker {
     /// for the filters; the driver runs it over each rule once relations
     /// arrive.
     pub fn check_rule(&mut self, rule: &Rule) -> Result<(), TyError> {
-        let _ = rule;
-        todo_m6!("check_rule (generators bind logic variables; head and filters typed)")
+        let head = &rule.head;
+        let head_cols = match self.decl(&head.name) {
+            Some(Decl::Relation(tys)) => tys.clone(),
+            _ => {
+                return Err(TyError::UndeclaredRelation {
+                    name: head.name.clone(),
+                    span: head.span,
+                })
+            }
+        };
+        let ctx = Ctx::new(None, None); // no `return` target in a rule
+        let mut vars: HashMap<Name, Ty> = HashMap::new();
+        let mut filters: Vec<&Expr> = Vec::new();
+
+        for conj in &rule.body {
+            let gen = match conj {
+                Expr::Call(c, args, _) => match &**c {
+                    Expr::Var(n, _) => match self.decl(n) {
+                        Some(Decl::Relation(tys)) => Some((n.clone(), args, tys.clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            match gen {
+                Some((name, args, cols)) => {
+                    if args.len() != cols.len() {
+                        return Err(TyError::ArityMismatch {
+                            callee: name,
+                            expected: cols.len(),
+                            found: args.len(),
+                            span: conj.span(),
+                        });
+                    }
+                    for (a, col) in args.iter().zip(&cols) {
+                        match a {
+                            Expr::Var(x, sp) => match vars.get(x).cloned() {
+                                Some(prev) => self.unify(col, &prev, *sp)?,
+                                None => {
+                                    vars.insert(x.clone(), col.clone());
+                                }
+                            },
+                            other => {
+                                self.check_expr(other, &ctx, Some(col))?;
+                            }
+                        }
+                    }
+                }
+                None => filters.push(conj),
+            }
+        }
+
+        if head.terms.len() != head_cols.len() {
+            return Err(TyError::ArityMismatch {
+                callee: head.name.clone(),
+                expected: head_cols.len(),
+                found: head.terms.len(),
+                span: head.span,
+            });
+        }
+        for (t, col) in head.terms.iter().zip(&head_cols) {
+            let ty = match t {
+                RuleTerm::Var(x) => match vars.get(x) {
+                    Some(t) => t.clone(),
+                    None => continue,
+                },
+                RuleTerm::Lit(Lit::Int(_)) => Ty::int(),
+                RuleTerm::Lit(Lit::Bool(_)) => Ty::bool(),
+                RuleTerm::Lit(Lit::Str(_)) => Ty::str(),
+                RuleTerm::Lit(Lit::Unit) => Ty::unit(),
+            };
+            self.unify(&ty, col, head.span)?;
+        }
+
+        let mut fctx = ctx.clone();
+        for (x, t) in &vars {
+            fctx = fctx.extend(x.clone(), t.clone());
+        }
+        for f in filters {
+            self.check_expr(f, &fctx, Some(&Ty::bool()))?;
+        }
+        Ok(())
     }
 }
 

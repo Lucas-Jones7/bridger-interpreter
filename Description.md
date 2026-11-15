@@ -93,3 +93,16 @@
 
 
 3. I had an assistant draft some of the Expr::(...) sections that I was really struggling with. I then stepped through, and ran the cargo M5 tests to make sure I understood the code I had (as well as make sure it was working properly).
+
+
+# M6 Concept Questions ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+1. 
+2. 
+3. 
+4. 
+5. 
+
+# How I implemented it
+1. 
+2. 
+3. 

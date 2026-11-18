@@ -30,8 +30,8 @@
 
 use super::{Checker, Ctx, TyError, MAX_NESTING};
 use crate::ast::{
-    BinOp, Decl, Expr, Generics, Lit, Name, Param, QArg, Query, Rel, Rule, Span, Stmt, Term as RuleTerm,
-    TraitRef, Ty, TyKind, UnOp,
+    BinOp, Decl, Expr, Generics, Lit, Name, Param, QArg, Query, Rel, Rule, Span, Stmt,
+    Term as RuleTerm, TraitRef, Ty, TyKind, UnOp,
 };
 use std::collections::HashMap;
 
@@ -536,18 +536,30 @@ impl Checker {
         self.solve(id, ty.clone());
         Ok(())
     }
-    
+
     fn relation_columns(&self, name: &Name, ctx: &Ctx, span: Span) -> Result<Vec<Ty>, TyError> {
         if ctx.lookup(name).is_some() {
-            return Err(TyError::NotARelation { name: name.clone(), span });
+            return Err(TyError::NotARelation {
+                name: name.clone(),
+                span,
+            });
         }
         match self.decl(name) {
             Some(Decl::Relation(tys)) => Ok(tys.clone()),
-            Some(_) => Err(TyError::NotARelation { name: name.clone(), span }),
+            Some(_) => Err(TyError::NotARelation {
+                name: name.clone(),
+                span,
+            }),
             None if crate::interp::prelude::native_names().any(|n| n == name) => {
-                Err(TyError::NotARelation { name: name.clone(), span })
+                Err(TyError::NotARelation {
+                    name: name.clone(),
+                    span,
+                })
             }
-            None => Err(TyError::UndeclaredRelation { name: name.clone(), span }),
+            None => Err(TyError::UndeclaredRelation {
+                name: name.clone(),
+                span,
+            }),
         }
     }
 
@@ -576,10 +588,12 @@ impl Checker {
                 QArg::Expr(e) => {
                     self.check_expr(e, ctx, Some(col))?;
                 }
-                QArg::Hole(Some(x)) => match holes.iter().find(|h| &h.0 == x).map(|h| h.1.clone()) {
-                    Some(prev) => self.unify(col, &prev, span)?,
-                    None => holes.push((x.clone(), col.clone())),
-                },
+                QArg::Hole(Some(x)) => {
+                    match holes.iter().find(|h| &h.0 == x).map(|h| h.1.clone()) {
+                        Some(prev) => self.unify(col, &prev, span)?,
+                        None => holes.push((x.clone(), col.clone())),
+                    }
+                }
                 QArg::Hole(None) => {}
             }
         }

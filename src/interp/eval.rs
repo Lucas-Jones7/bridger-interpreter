@@ -454,7 +454,9 @@ impl Interpreter {
                 match rel {
                     Rel::Add(q) => {
                         if self.materializing {
-                            return Err(crate::interp::RuntimeError::QueryInFilter { span: *span }.into());
+                            return Err(
+                                crate::interp::RuntimeError::QueryInFilter { span: *span }.into()
+                            );
                         }
                         let arity = self.relation_arity(&q.name, *span, env)?;
                         let mut tuple = Vec::with_capacity(q.args.len());
@@ -474,14 +476,18 @@ impl Interpreter {
                             .into());
                         }
                         if hole {
-                            return Err(crate::interp::RuntimeError::HoleInAdd { span: *span }.into());
+                            return Err(
+                                crate::interp::RuntimeError::HoleInAdd { span: *span }.into()
+                            );
                         }
                         self.db.add(&q.name, tuple);
                         Ok(Value::Unit)
                     }
                     Rel::Clear(name) => {
                         if self.materializing {
-                            return Err(crate::interp::RuntimeError::QueryInFilter { span: *span }.into());
+                            return Err(
+                                crate::interp::RuntimeError::QueryInFilter { span: *span }.into()
+                            );
                         }
                         self.relation_arity(name, *span, env)?;
                         self.db.clear(name);

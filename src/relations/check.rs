@@ -31,8 +31,15 @@ fn is_native(name: &str) -> bool {
 }
 
 const IMPURE_NATIVES: &[&str] = &[
-    "print", "println", "to_string", "read_int", "read_bool", "read_line",
-    "read_int_opt", "read_bool_opt", "read_line_opt",
+    "print",
+    "println",
+    "to_string",
+    "read_int",
+    "read_bool",
+    "read_line",
+    "read_int_opt",
+    "read_bool_opt",
+    "read_line_opt",
 ];
 
 fn callback_pos(name: &str) -> Option<usize> {
@@ -237,7 +244,12 @@ impl Purity<'_> {
         subexprs(e).into_iter().find_map(|c| self.scan(c, locals))
     }
 
-    fn call_witness(&self, name: &Name, args: &[Expr], locals: &HashSet<Name>) -> Option<Vec<Name>> {
+    fn call_witness(
+        &self,
+        name: &Name,
+        args: &[Expr],
+        locals: &HashSet<Name>,
+    ) -> Option<Vec<Name>> {
         if locals.contains(name) {
             return Some(vec![name.clone()]);
         }
@@ -279,33 +291,6 @@ impl Purity<'_> {
         }
     }
 }
-
-/// A filter must be pure (reference, "Purity and effects"): a deterministic
-/// function of the variables the generators bound. The never-pure forms are
-/// `ref` / `deref` / `:=`, `add` / `clear`, every query (`solutions q`, a
-/// bare `q`, `for q`), `while` / `for`, and the impure builtins (`print`,
-/// `read_*`); a call is pure only if it names a function known pure or a pure
-/// native, so a call through a parameter, a local, a global, or a computed
-/// closure is impure — a locally bound name is a local wherever it appears,
-/// whatever function shares its name; a method call reaches one head's
-/// method when the declarations settle the receiver (`self`, a parameter, a
-/// literal, a type or struct name, a generator variable, or a field chain
-/// from one) and every impl's method otherwise, and a method with no impl
-/// behind it is a built-in conformance, pure; the function handed to
-/// `map`/`filter`/`fold` must be a named function, a pure native, or a
-/// lambda, for the same reason; `e?` is pure when every
-/// `impl From`'s `from` is (it is a `match` and a `return`, and `return` is
-/// control, not an effect). A
-/// function is pure when its body is, and the set of pure functions is the
-/// **greatest** fixpoint: assume every function pure, strike out each whose
-/// body contains a never-pure form or calls a struck-out function, repeat
-/// until nothing changes. (Equivalently: the impure set is the least fixpoint
-/// of "reaches an effect".) Two further conditions make a filter total, which
-/// the fixpoint engine needs: the pure call graph is **acyclic** (no self- or
-/// mutual recursion among filter-reachable functions), and no such function
-/// takes a function-typed parameter. A rejected filter reports the chain of
-/// calls from the filter to the effect it reaches (`Impure { witness }`).
-/// `generators` is `check_generators`'s answer for this rule.
 
 fn impure_functions(program: &Program) -> HashMap<Name, Vec<Name>> {
     let mut p = Purity {
@@ -390,6 +375,32 @@ fn in_prelude(program: &Program, f: &Name) -> bool {
     program.spans.get(f).is_some_and(|s| s.src == SrcId(0))
 }
 
+/// A filter must be pure (reference, "Purity and effects"): a deterministic
+/// function of the variables the generators bound. The never-pure forms are
+/// `ref` / `deref` / `:=`, `add` / `clear`, every query (`solutions q`, a
+/// bare `q`, `for q`), `while` / `for`, and the impure builtins (`print`,
+/// `read_*`); a call is pure only if it names a function known pure or a pure
+/// native, so a call through a parameter, a local, a global, or a computed
+/// closure is impure — a locally bound name is a local wherever it appears,
+/// whatever function shares its name; a method call reaches one head's
+/// method when the declarations settle the receiver (`self`, a parameter, a
+/// literal, a type or struct name, a generator variable, or a field chain
+/// from one) and every impl's method otherwise, and a method with no impl
+/// behind it is a built-in conformance, pure; the function handed to
+/// `map`/`filter`/`fold` must be a named function, a pure native, or a
+/// lambda, for the same reason; `e?` is pure when every
+/// `impl From`'s `from` is (it is a `match` and a `return`, and `return` is
+/// control, not an effect). A
+/// function is pure when its body is, and the set of pure functions is the
+/// **greatest** fixpoint: assume every function pure, strike out each whose
+/// body contains a never-pure form or calls a struck-out function, repeat
+/// until nothing changes. (Equivalently: the impure set is the least fixpoint
+/// of "reaches an effect".) Two further conditions make a filter total, which
+/// the fixpoint engine needs: the pure call graph is **acyclic** (no self- or
+/// mutual recursion among filter-reachable functions), and no such function
+/// takes a function-typed parameter. A rejected filter reports the chain of
+/// calls from the filter to the effect it reaches (`Impure { witness }`).
+/// `generators` is `check_generators`'s answer for this rule.
 pub fn check_pure(program: &Program, rule: &Rule, generators: &[bool]) -> Result<(), RuleError> {
     let rule_vars = generator_vars(rule, generators);
     let purity = Purity {
@@ -406,7 +417,10 @@ pub fn check_pure(program: &Program, rule: &Rule, generators: &[bool]) -> Result
         for f in reach.iter().filter(|f| !in_prelude(program, f)) {
             if let Some(Decl::Fn(_, params, _, _)) = program.decls.get(f) {
                 if params.iter().any(|p| matches!(p.ty.kind, TyKind::Fn(..))) {
-                    return Err(RuleError::HigherOrder { name: f.clone(), span });
+                    return Err(RuleError::HigherOrder {
+                        name: f.clone(),
+                        span,
+                    });
                 }
             }
         }
@@ -417,7 +431,10 @@ pub fn check_pure(program: &Program, rule: &Rule, generators: &[bool]) -> Result
         // 3. Recursive
         for f in reach.iter().filter(|f| !in_prelude(program, f)) {
             if is_recursive(program, f) {
-                return Err(RuleError::Recursive { name: f.clone(), span });
+                return Err(RuleError::Recursive {
+                    name: f.clone(),
+                    span,
+                });
             }
         }
     }

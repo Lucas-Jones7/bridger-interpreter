@@ -30,6 +30,7 @@
 use super::Interpreter;
 use super::{Control, Env, Value};
 use crate::ast::Expr;
+use crate::ast::{Decl, Name, Pattern};
 use crate::relations::engine::named_holes;
 
 impl Interpreter {
@@ -533,14 +534,168 @@ impl Interpreter {
             }
 
             // ---- M7: algebraic data types ----
-            Expr::Ctor(..) => todo_m7!("E-Ctor"),
-            Expr::Match(..) => todo_m7!("E-Match"),
-            Expr::Try(..) => todo_m7!("E-Try (`?`: match + return)"),
+            Expr::Ctor(name, args, span) => {
+                use crate::interp::error::RuntimeError;
+                // resolve the name first
+                let arity = self.program.decls.values().find_map(|d| match d {
+                    Decl::Type(_, vs) => {
+                        vs.iter().find(|v| &v.name == name).map(|v| v.fields.len())
+                    }
+                    _ => None,
+                });
+                let Some(arity) = arity else {
+                    return Err(RuntimeError::UnboundVariable {
+                        name: name.clone(),
+                        span: *span,
+                    }
+                    .into());
+                };
+                // then run the arguments, left to right
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval_expr(a, env)?);
+                }
+                // and count them last
+                if vals.len() != arity {
+                    return Err(RuntimeError::ArityMismatch {
+                        expected: arity,
+                        found: vals.len(),
+                        span: *span,
+                    }
+                    .into());
+                }
+                Ok(Value::Ctor(name.clone(), vals.into()))
+            }
+            Expr::Match(scrut, arms, span) => {
+                use crate::interp::error::RuntimeError;
+                let v = self.eval_expr(scrut, env)?;
+                for arm in arms {
+                    let mut binds = Vec::new();
+                    if !Self::match_pat(&arm.pat, &v, &mut binds) {
+                        continue;
+                    }
+                    let mut arm_env = env.clone();
+                    for (x, val) in binds {
+                        arm_env = arm_env.extend(x, val);
+                    }
+                    if let Some(g) = &arm.guard {
+                        match self.eval_expr(g, &arm_env)? {
+                            Value::Bool(true) => {}
+                            Value::Bool(false) => continue,
+                            other => {
+                                return Err(RuntimeError::TypeError {
+                                    expected: crate::ast::Ty::bool(),
+                                    found: crate::interp::value::type_of(&other),
+                                    span: g.span(),
+                                }
+                                .into())
+                            }
+                        }
+                    }
+                    return self.eval_expr(&arm.body, &arm_env);
+                }
+                Err(RuntimeError::NonExhaustiveMatch { span: *span }.into())
+            }
+            Expr::Try(sub, span) => {
+                let v = self.eval_expr(sub, env)?;
+                match &v {
+                    Value::Ctor(n, args) if (n == "Ok" || n == "Some") && args.len() == 1 => {
+                        Ok(args[0].clone())
+                    }
+                    // a failure leaves the function on the same channel `return` uses
+                    Value::Ctor(n, _) if n == "Err" || n == "None" => Err(Control::Return(v)),
+                    other => Err(crate::interp::error::RuntimeError::TypeError {
+                        expected: crate::ast::Ty::named("Option".to_string(), vec![]),
+                        found: crate::interp::value::type_of(other),
+                        span: *span,
+                    }
+                    .into()),
+                }
+            }
 
             // ---- M8: objects ----
             Expr::Struct(..) => todo_m8!("E-Struct"),
             Expr::Field(..) => todo_m8!("E-Field (struct field access)"),
             Expr::Method(..) => todo_m8!("E-Method (head-type dispatch)"),
+        }
+    }
+
+    fn match_pat(p: &Pattern, v: &Value, out: &mut Vec<(Name, Value)>) -> bool {
+        use crate::ast::Lit;
+        match p {
+            Pattern::Wild(_) => true,
+            Pattern::Var(x, _) => {
+                out.push((x.clone(), v.clone()));
+                true
+            }
+            Pattern::Lit(l, _) => match (l, v) {
+                (Lit::Int(a), Value::Int(b)) => a == b,
+                (Lit::Bool(a), Value::Bool(b)) => a == b,
+                (Lit::Str(a), Value::Str(b)) => a.as_str() == &**b,
+                (Lit::Unit, Value::Unit) => true,
+                _ => false,
+            },
+            Pattern::Ctor(name, ps, _) => match v {
+                Value::Ctor(n, args) if n == name && args.len() == ps.len() => ps
+                    .iter()
+                    .zip(args.iter())
+                    .all(|(p, a)| Self::match_pat(p, a, out)),
+                _ => false,
+            },
+            Pattern::Tuple(ps, _) => match v {
+                Value::Tuple(items) if items.len() == ps.len() => ps
+                    .iter()
+                    .zip(items.iter())
+                    .all(|(p, a)| Self::match_pat(p, a, out)),
+                _ => false,
+            },
+            Pattern::List(ps, rest, _) => {
+                let Value::List(list) = v else { return false };
+                let mut cur = list;
+                for p in ps {
+                    let Some((h, t)) = cur.uncons() else {
+                        return false;
+                    };
+                    if !Self::match_pat(p, h, out) {
+                        return false;
+                    }
+                    cur = t;
+                }
+                match rest {
+                    Some(r) => {
+                        // the tail is shared, not rebuilt
+                        out.push((r.clone(), Value::List(cur.clone())));
+                        true
+                    }
+                    None => cur.is_empty(),
+                }
+            }
+            Pattern::Cons(h, t, _) => {
+                let Value::List(list) = v else { return false };
+                let Some((head, tail)) = list.uncons() else {
+                    return false;
+                };
+                Self::match_pat(h, head, out) && Self::match_pat(t, &Value::List(tail.clone()), out)
+            }
+            Pattern::Struct(name, fields, _) => match v {
+                Value::Struct(n, fs) if n == name => {
+                    fields
+                        .iter()
+                        .all(|(f, p)| match fs.iter().find(|(k, _)| k == f) {
+                            Some((_, fv)) => Self::match_pat(p, fv, out),
+                            None => false,
+                        })
+                }
+                _ => false,
+            },
+            Pattern::Or(a, b, _) => {
+                let mark = out.len();
+                if Self::match_pat(a, v, out) {
+                    return true;
+                }
+                out.truncate(mark); // forget the failed left side's bindings
+                Self::match_pat(b, v, out)
+            }
         }
     }
 }

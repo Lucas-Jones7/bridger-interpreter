@@ -441,6 +441,99 @@ pub fn check_pure(program: &Program, rule: &Rule, generators: &[bool]) -> Result
     Ok(())
 }
 
+fn check_one_guard(
+    program: &Program,
+    purity: &Purity,
+    g: &Expr,
+    locals: &HashSet<Name>,
+) -> Result<(), RuleError> {
+    let span = g.span();
+    // a function with a function-typed parameter cannot be followed
+    let reach = reachable(program, callees(program, g, locals));
+    for f in reach.iter().filter(|f| !in_prelude(program, f)) {
+        if let Some(Decl::Fn(_, params, _, _)) = program.decls.get(f) {
+            if params.iter().any(|p| matches!(p.ty.kind, TyKind::Fn(..))) {
+                return Err(RuleError::HigherOrder {
+                    name: f.clone(),
+                    span,
+                });
+            }
+        }
+    }
+    match purity.scan(g, locals) {
+        Some(witness) => Err(RuleError::ImpureGuard { span, witness }),
+        None => Ok(()),
+    }
+}
+
+/// Walk `e` in source order, checking every match guard it contains.
+fn walk_guards(
+    program: &Program,
+    purity: &Purity,
+    e: &Expr,
+    locals: &HashSet<Name>,
+) -> Result<(), RuleError> {
+    match e {
+        Expr::Match(scrut, arms, _) => {
+            walk_guards(program, purity, scrut, locals)?;
+            for arm in arms {
+                let mut l = locals.clone();
+                l.extend(arm.pat.binders());
+                if let Some(g) = &arm.guard {
+                    check_one_guard(program, purity, g, &l)?;
+                    walk_guards(program, purity, g, &l)?;
+                }
+                walk_guards(program, purity, &arm.body, &l)?;
+            }
+            Ok(())
+        }
+        Expr::Block(stmts, tail, _) => {
+            let mut l = locals.clone();
+            for s in stmts {
+                match s {
+                    Stmt::Let(x, _, rhs, _) => {
+                        walk_guards(program, purity, rhs, &l)?;
+                        l.insert(x.clone());
+                    }
+                    Stmt::Expr(e1) => walk_guards(program, purity, e1, &l)?,
+                }
+            }
+            match tail {
+                Some(t) => walk_guards(program, purity, t, &l),
+                None => Ok(()),
+            }
+        }
+        Expr::Lambda(params, body, _) => {
+            let mut l = locals.clone();
+            l.extend(params.iter().map(|p| p.name.clone()));
+            walk_guards(program, purity, body, &l)
+        }
+        Expr::For(x, iter, body, _) => {
+            walk_guards(program, purity, iter, locals)?;
+            let mut l = locals.clone();
+            l.insert(x.clone());
+            walk_guards(program, purity, body, &l)
+        }
+        Expr::ForQuery(q, body, _) => {
+            for a in helpers::query_exprs(q) {
+                walk_guards(program, purity, a, locals)?;
+            }
+            let mut l = locals.clone();
+            for a in &q.args {
+                if let crate::ast::QArg::Hole(Some(x)) = a {
+                    l.insert(x.clone());
+                }
+            }
+            walk_guards(program, purity, body, &l)
+        }
+        _ => {
+            for c in subexprs(e) {
+                walk_guards(program, purity, c, locals)?;
+            }
+            Ok(())
+        }
+    }
+}
 /// Every `match` guard in the program must be pure (M7): a guard is a test
 /// the matcher runs while choosing an arm, and an effect there would make the
 /// choice depend on how many arms were tried. The same purity judgment as a
@@ -449,8 +542,48 @@ pub fn check_pure(program: &Program, rule: &Rule, generators: &[bool]) -> Result
 /// guard runs once per arm and need not be total. Reports
 /// `ImpureGuard { witness }`.
 pub fn check_guards(program: &Program) -> Result<(), RuleError> {
-    let _ = program;
-    todo_m7!("check_guards: every match guard in the program is pure")
+    let purity = Purity {
+        program,
+        impure: impure_functions(program),
+    };
+    // every body in the program, in source order (a HashMap's order is not the file's)
+    let mut items: Vec<(crate::ast::Span, &Expr, HashSet<Name>)> = Vec::new();
+    for (name, decl) in &program.decls {
+        let Some(span) = program.spans.get(name).copied() else {
+            continue;
+        };
+        if span.src == SrcId(0) {
+            continue; // the prelude is trusted
+        }
+        match decl {
+            Decl::Fn(_, params, _, body) => items.push((span, body, param_set(params))),
+            Decl::Global(_, init) => items.push((span, init, HashSet::new())),
+            _ => {}
+        }
+    }
+    for imp in &program.impls {
+        if imp.span.src == SrcId(0) {
+            continue;
+        }
+        for m in &imp.methods {
+            let mut locals = param_set(&m.params);
+            locals.insert("self".to_string());
+            items.push((m.span, &m.body, locals));
+        }
+    }
+    for rule in &program.rules {
+        if rule.span.src == SrcId(0) {
+            continue;
+        }
+        for conj in &rule.body {
+            items.push((rule.span, conj, HashSet::new()));
+        }
+    }
+    items.sort_by_key(|(s, _, _)| (s.src.0, s.start));
+    for (_, body, locals) in items {
+        walk_guards(program, &purity, body, &locals)?;
+    }
+    Ok(())
 }
 
 /// Provided helpers (Milestone M6): walks over expressions that no rule

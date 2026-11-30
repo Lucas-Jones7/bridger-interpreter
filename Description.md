@@ -128,7 +128,7 @@ The flag is set immediately before calling fixpoint() and cleared immediately af
 
 3. An example of a value that escapes both arms is (None, true). The first arm (None, _) does not match because the first component is None but the second component is urestricted, so actually it does match. Another example is (Some(1), true), the first arm does not match because its first component is Some, and the second arm does not match because its second component is true. The important part is that exhaustiveness must consider combinations of values across multiple colums. My usefulness algorithm recursively specializes the pattern matrix using the constructors in each column. It discovers that the combination (Some(_), true) is not covered even though the individual columns each have patterns that appear to cover their possible constructors. My is_exhaustive function also excludes guarded arms from the pattern rows. For example, in match Err("no") { Ok(n) if n > 0 => n, Ok(_) | Err(_) => 0 }, the guarded Ok(n) arm cannot be relied upon for exhaustiveness because its guard could evaluate to false. The unguarded Ok(_) | Err(_) arm covers both possibilities independently, so the match is exhaustive.
 
-4. 
+4. working on this
 
 5. 
 

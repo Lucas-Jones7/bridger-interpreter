@@ -31,8 +31,8 @@ use super::Interpreter;
 use super::{Control, Env, Value};
 use crate::ast::Expr;
 use crate::ast::{Decl, Name, Pattern};
-use crate::relations::engine::named_holes;
 use crate::ast::{Method, Span};
+use crate::relations::engine::named_holes;
 use std::rc::Rc;
 
 impl Interpreter {
@@ -616,7 +616,9 @@ impl Interpreter {
                         }
                         Err(Control::Return(v.clone()))
                     }
-                    Value::Ctor(n, _) if n == "Err" || n == "None" => Err(Control::Return(v.clone())),
+                    Value::Ctor(n, _) if n == "Err" || n == "None" => {
+                        Err(Control::Return(v.clone()))
+                    }
                     other => Err(crate::interp::error::RuntimeError::TypeError {
                         expected: crate::ast::Ty::named("Option".to_string(), vec![]),
                         found: crate::interp::value::type_of(other),
@@ -698,7 +700,9 @@ impl Interpreter {
                 use crate::interp::error::RuntimeError;
                 // a bare type name as the receiver stands for the type
                 let recv_v = match &**recv {
-                    Expr::Ctor(n, a, _) if a.is_empty() && self.is_type_name(n) => Value::Type(n.clone()),
+                    Expr::Ctor(n, a, _) if a.is_empty() && self.is_type_name(n) => {
+                        Value::Type(n.clone())
+                    }
                     Expr::Var(n, _) if env.lookup(n).is_none() && self.is_type_name(n) => {
                         Value::Type(n.clone())
                     }
@@ -751,8 +755,9 @@ impl Interpreter {
                                 "String" => Some(Value::Str("".into())),
                                 _ => None,
                             };
-                            if sample.is_some_and(|s| crate::interp::prelude::builtin_method(&s, m).is_some())
-                            {
+                            if sample.is_some_and(|s| {
+                                crate::interp::prelude::builtin_method(&s, m).is_some()
+                            }) {
                                 return Err(RuntimeError::NoReceiver {
                                     method: m.clone(),
                                     span: *span,

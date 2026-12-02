@@ -475,7 +475,10 @@ pub fn check_pure(program: &Program, rule: &Rule, generators: &[bool]) -> Result
         // 1. HigherOrder
         for f in reach.iter().filter(|f| !in_prelude(program, f)) {
             if takes_fn_param(program, f) {
-                return Err(RuleError::HigherOrder { name: f.clone(), span });
+                return Err(RuleError::HigherOrder {
+                    name: f.clone(),
+                    span,
+                });
             }
         }
         // 2. Impure
@@ -506,7 +509,10 @@ fn check_one_guard(
     let reach = reachable(program, callees(program, g, locals));
     for f in reach.iter().filter(|f| !in_prelude(program, f)) {
         if takes_fn_param(program, f) {
-            return Err(RuleError::HigherOrder { name: f.clone(), span });
+            return Err(RuleError::HigherOrder {
+                name: f.clone(),
+                span,
+            });
         }
     }
     match purity.scan(g, locals) {

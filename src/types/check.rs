@@ -647,7 +647,9 @@ impl Checker {
             Expr::Struct(name, fields, span) => {
                 let Some((g, declared)) = self.struct_decl(name) else {
                     return Err(
-                        if self.decl(name).is_some() || matches!(name.as_str(), "Int" | "Bool" | "String") {
+                        if self.decl(name).is_some()
+                            || matches!(name.as_str(), "Int" | "Bool" | "String")
+                        {
                             TyError::NotAStruct {
                                 name: name.clone(),
                                 span: *span,

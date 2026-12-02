@@ -32,6 +32,8 @@ use super::{Control, Env, Value};
 use crate::ast::Expr;
 use crate::ast::{Decl, Name, Pattern};
 use crate::relations::engine::named_holes;
+use crate::ast::{Method, Span};
+use std::rc::Rc;
 
 impl Interpreter {
     /// Evaluate `e` in environment `env`.
@@ -602,8 +604,19 @@ impl Interpreter {
                     Value::Ctor(n, args) if (n == "Ok" || n == "Some") && args.len() == 1 => {
                         Ok(args[0].clone())
                     }
-                    // a failure leaves the function on the same channel `return` uses
-                    Value::Ctor(n, _) if n == "Err" || n == "None" => Err(Control::Return(v)),
+                    // an `Err` the checker recorded a `from` for is converted on the way out
+                    Value::Ctor(n, args) if n == "Err" && args.len() == 1 => {
+                        if let Some(from) = self.conversions.get(span).cloned() {
+                            let converted =
+                                self.run_method(&from, None, vec![args[0].clone()], env, *span)?;
+                            return Err(Control::Return(Value::Ctor(
+                                "Err".to_string(),
+                                Rc::from(vec![converted]),
+                            )));
+                        }
+                        Err(Control::Return(v.clone()))
+                    }
+                    Value::Ctor(n, _) if n == "Err" || n == "None" => Err(Control::Return(v.clone())),
                     other => Err(crate::interp::error::RuntimeError::TypeError {
                         expected: crate::ast::Ty::named("Option".to_string(), vec![]),
                         found: crate::interp::value::type_of(other),
@@ -614,9 +627,159 @@ impl Interpreter {
             }
 
             // ---- M8: objects ----
-            Expr::Struct(..) => todo_m8!("E-Struct"),
-            Expr::Field(..) => todo_m8!("E-Field (struct field access)"),
-            Expr::Method(..) => todo_m8!("E-Method (head-type dispatch)"),
+            Expr::Struct(name, fields, span) => {
+                use crate::interp::error::RuntimeError;
+                // 1. a field named twice
+                for (i, (f, _)) in fields.iter().enumerate() {
+                    if fields[..i].iter().any(|(g, _)| g == f) {
+                        return Err(RuntimeError::DuplicateField {
+                            field: f.clone(),
+                            span: *span,
+                        }
+                        .into());
+                    }
+                }
+                // 2. the name must be a struct
+                let Some(Decl::Struct(_, declared)) = self.program.decls.get(name) else {
+                    return Err(RuntimeError::NotAStruct {
+                        name: name.clone(),
+                        span: *span,
+                    }
+                    .into());
+                };
+                let declared: Vec<Name> = declared.iter().map(|d| d.name.clone()).collect();
+                // 3. a declared field left out
+                if let Some(missing) = declared
+                    .iter()
+                    .find(|d| !fields.iter().any(|(f, _)| f == *d))
+                {
+                    return Err(RuntimeError::MissingField {
+                        field: missing.clone(),
+                        span: *span,
+                    }
+                    .into());
+                }
+                // 4. a field that is not declared
+                if let Some((f, _)) = fields.iter().find(|(f, _)| !declared.contains(f)) {
+                    return Err(RuntimeError::NoSuchField {
+                        field: f.clone(),
+                        span: *span,
+                    }
+                    .into());
+                }
+                // field expressions run in the order the literal writes them ...
+                let mut vals: Vec<(Name, Value)> = Vec::with_capacity(fields.len());
+                for (f, fe) in fields {
+                    vals.push((f.clone(), self.eval_expr(fe, env)?));
+                }
+                // ... and are stored in declaration order
+                let stored: Vec<(Name, Value)> = declared
+                    .iter()
+                    .filter_map(|d| vals.iter().find(|(f, _)| f == d).cloned())
+                    .collect();
+                Ok(Value::Struct(name.clone(), Rc::from(stored)))
+            }
+            Expr::Field(sub, f, span) => match self.eval_expr(sub, env)? {
+                Value::Struct(_, fs) => match fs.iter().find(|(k, _)| k == f) {
+                    Some((_, v)) => Ok(v.clone()),
+                    None => Err(crate::interp::error::RuntimeError::NoSuchField {
+                        field: f.clone(),
+                        span: *span,
+                    }
+                    .into()),
+                },
+                _ => Err(crate::interp::error::RuntimeError::NoSuchField {
+                    field: f.clone(),
+                    span: *span,
+                }
+                .into()),
+            },
+            Expr::Method(recv, m, args, span) => {
+                use crate::interp::error::RuntimeError;
+                // a bare type name as the receiver stands for the type
+                let recv_v = match &**recv {
+                    Expr::Ctor(n, a, _) if a.is_empty() && self.is_type_name(n) => Value::Type(n.clone()),
+                    Expr::Var(n, _) if env.lookup(n).is_none() && self.is_type_name(n) => {
+                        Value::Type(n.clone())
+                    }
+                    other => self.eval_expr(other, env)?,
+                };
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval_expr(a, env)?);
+                }
+                // the checker's recorded choice, then the head's method, then a built-in
+                let found = self.conversions.get(span).cloned().or_else(|| {
+                    let key = self.head_key(&recv_v)?;
+                    self.methods.get(&(key, m.clone())).cloned()
+                });
+                let is_type = matches!(recv_v, Value::Type(_));
+                match found {
+                    Some(meth) => {
+                        if meth.has_self && is_type {
+                            return Err(RuntimeError::NoReceiver {
+                                method: m.clone(),
+                                span: *span,
+                            }
+                            .into());
+                        }
+                        if !meth.has_self && !is_type {
+                            return Err(RuntimeError::NotAMethod {
+                                method: m.clone(),
+                                ty: self.head_key(&recv_v).unwrap_or_default(),
+                                span: *span,
+                            }
+                            .into());
+                        }
+                        if meth.params.len() != vals.len() {
+                            return Err(RuntimeError::ArityMismatch {
+                                expected: meth.params.len(),
+                                found: vals.len(),
+                                span: *span,
+                            }
+                            .into());
+                        }
+                        let receiver = if meth.has_self { Some(recv_v) } else { None };
+                        self.run_method(&meth, receiver, vals, env, *span)
+                    }
+                    None => {
+                        if let Value::Type(n) = &recv_v {
+                            // a built-in method (`Int.cmp(..)`) called on the type name
+                            let sample = match n.as_str() {
+                                "Int" => Some(Value::Int(0)),
+                                "Bool" => Some(Value::Bool(false)),
+                                "String" => Some(Value::Str("".into())),
+                                _ => None,
+                            };
+                            if sample.is_some_and(|s| crate::interp::prelude::builtin_method(&s, m).is_some())
+                            {
+                                return Err(RuntimeError::NoReceiver {
+                                    method: m.clone(),
+                                    span: *span,
+                                }
+                                .into());
+                            }
+                            return Err(RuntimeError::NoSuchMethod {
+                                method: m.clone(),
+                                span: *span,
+                            }
+                            .into());
+                        }
+                        match crate::interp::prelude::builtin_method(&recv_v, m) {
+                            Some(id) => {
+                                let mut all = vec![recv_v];
+                                all.extend(vals);
+                                self.eval_prelude(id, all, *span).map_err(Control::from)
+                            }
+                            None => Err(RuntimeError::NoSuchMethod {
+                                method: m.clone(),
+                                span: *span,
+                            }
+                            .into()),
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -696,6 +859,77 @@ impl Interpreter {
                 out.truncate(mark); // forget the failed left side's bindings
                 Self::match_pat(b, v, out)
             }
+        }
+    }
+
+    /// Whether `n` names a struct, a `type`, or a built-in type.
+    fn is_type_name(&self, n: &str) -> bool {
+        matches!(n, "Int" | "Bool" | "String")
+            || matches!(
+                self.program.decls.get(n),
+                Some(Decl::Struct(..) | Decl::Type(..))
+            )
+    }
+
+    /// Run an impl method: the scope starts at the root, with `self` bound when
+    /// the method takes one and then each parameter; a `Return` is the call's value.
+    fn run_method(
+        &mut self,
+        meth: &Method,
+        recv: Option<Value>,
+        args: Vec<Value>,
+        env: &Env,
+        span: Span,
+    ) -> Result<Value, Control> {
+        let mut call_env = env.root().clone();
+        if let Some(r) = recv {
+            call_env = call_env.extend("self".to_string(), r);
+        }
+        for (p, v) in meth.params.iter().zip(args) {
+            call_env = call_env.extend(p.name.clone(), v);
+        }
+        self.enter_call(span)?;
+        let result = self.eval_expr(&meth.body, &call_env);
+        self.leave_call();
+        match result {
+            Err(Control::Return(v)) => Ok(v),
+            other => other,
+        }
+    }
+}
+
+mod head {
+    use crate::ast::Decl;
+    use crate::interp::value::Value;
+    use crate::interp::Interpreter;
+
+    impl Interpreter {
+        /// The key of `v`'s head in `self.methods`: a struct's name, the
+        /// name a `Value::Type` carries, the type that declares a
+        /// constructor, or a built-in head ("Int", "Bool", "String", "()",
+        /// "[]"). A tuple, reference, closure, or relation has no head.
+        pub fn head_key(&self, v: &Value) -> Option<String> {
+            let key = match v {
+                Value::Struct(n, _) | Value::Type(n) => n.clone(),
+                Value::Ctor(c, _) => self.declaring_type(c)?,
+                Value::Int(_) => "Int".to_string(),
+                Value::Bool(_) => "Bool".to_string(),
+                Value::Str(_) => "String".to_string(),
+                Value::Unit => "()".to_string(),
+                Value::List(_) => "[]".to_string(),
+                _ => return None,
+            };
+            Some(key)
+        }
+
+        /// The name of the `type` declaration with a constructor `c`.
+        fn declaring_type(&self, c: &str) -> Option<String> {
+            let declares = |d: &Decl| match d {
+                Decl::Type(_, vs) => vs.iter().any(|x| x.name == c),
+                _ => false,
+            };
+            let (name, _) = self.program.decls.iter().find(|(_, d)| declares(d))?;
+            Some(name.clone())
         }
     }
 }

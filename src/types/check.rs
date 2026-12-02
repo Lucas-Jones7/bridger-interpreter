@@ -495,9 +495,16 @@ impl Checker {
             // ---- M7: algebraic data types ----
             Expr::Ctor(name, args, span) => {
                 let Some((tname, g, fields)) = self.ctor_info(name) else {
-                    return Err(TyError::UnknownConstructor {
-                        name: name.clone(),
-                        span: *span,
+                    return Err(if self.struct_decl(name).is_some() {
+                        TyError::NotAConstructor {
+                            name: name.clone(),
+                            span: *span,
+                        }
+                    } else {
+                        TyError::UnknownConstructor {
+                            name: name.clone(),
+                            span: *span,
+                        }
                     });
                 };
                 // the checker reports arity before it checks any argument
@@ -510,6 +517,16 @@ impl Checker {
                     });
                 }
                 let (metas, map) = self.fresh_args(&g);
+                for tp in &g.params {
+                    if let Some(b) = &tp.bound {
+                        let tr = TraitRef {
+                            name: b.name.clone(),
+                            args: b.args.iter().map(|a| a.substitute(&map)).collect(),
+                            span: *span,
+                        };
+                        self.require_trait(tr, map[&tp.name].clone(), *span);
+                    }
+                }
                 let result = Ty::named(tname, metas);
                 if let Some(want) = expected {
                     self.unify(&result, want, *span)?; // lets the expected type reach the arguments
@@ -595,8 +612,18 @@ impl Checker {
                     }
                     TyKind::Named(n, ra) if n == carrier => {
                         if let (Some(e), Some(re)) = (&err, ra.get(1)) {
-                            // M7: the error types must agree exactly (found = operand's)
-                            self.unify(e, re, sub.span())?;
+                            let (e, re) = (self.resolve(e), self.resolve(re));
+                            if e != re {
+                                let saved = self.metas.clone();
+                                if let Err(mismatch) = self.unify(&e, &re, sub.span()) {
+                                    self.metas = saved;
+                                    // M8: an `impl From<e> for re` converts the error
+                                    match self.find_from(&e, &re, *span) {
+                                        Some(from) => self.record_conversion(*span, from),
+                                        None => return Err(mismatch),
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {
@@ -617,9 +644,172 @@ impl Checker {
             }
 
             // ---- M8: objects ----
-            Expr::Struct(..) => todo_m8!("T-Struct"),
-            Expr::Field(..) => todo_m8!("T-Field"),
-            Expr::Method(..) => todo_m8!("T-Method (dispatch on the receiver's type; bounds)"),
+            Expr::Struct(name, fields, span) => {
+                let Some((g, declared)) = self.struct_decl(name) else {
+                    return Err(
+                        if self.decl(name).is_some() || matches!(name.as_str(), "Int" | "Bool" | "String") {
+                            TyError::NotAStruct {
+                                name: name.clone(),
+                                span: *span,
+                            }
+                        } else {
+                            TyError::UnknownType {
+                                name: name.clone(),
+                                span: *span,
+                            }
+                        },
+                    );
+                };
+                let (ty, map) = self.instantiate_struct(name, &g, expected, *span)?;
+                let mut seen: Vec<&Name> = Vec::new();
+                for (f, fe) in fields {
+                    if seen.contains(&f) {
+                        return Err(TyError::DuplicateField {
+                            field: f.clone(),
+                            span: fe.span(),
+                        });
+                    }
+                    seen.push(f);
+                    let Some(fd) = declared.iter().find(|d| d.name == *f) else {
+                        return Err(TyError::NoSuchField {
+                            field: f.clone(),
+                            span: fe.span(),
+                        });
+                    };
+                    self.check_expr(fe, ctx, Some(&fd.ty.substitute(&map)))?;
+                }
+                for d in &declared {
+                    if !fields.iter().any(|(f, _)| *f == d.name) {
+                        return Err(TyError::MissingField {
+                            field: d.name.clone(),
+                            span: *span,
+                        });
+                    }
+                }
+                self.finish(ty, expected, *span)
+            }
+            Expr::Field(sub, f, span) => {
+                let t = self.check_expr(sub, ctx, None)?;
+                let t = self.resolve(&t);
+                let ty = match &t.kind {
+                    TyKind::Named(n, args) => match self.struct_decl(n) {
+                        Some((g, fields)) => {
+                            let Some(fd) = fields.iter().find(|d| d.name == *f) else {
+                                return Err(TyError::NoSuchField {
+                                    field: f.clone(),
+                                    span: *span,
+                                });
+                            };
+                            let map: HashMap<Name, Ty> = g
+                                .params
+                                .iter()
+                                .map(|p| p.name.clone())
+                                .zip(args.iter().cloned())
+                                .collect();
+                            fd.ty.substitute(&map)
+                        }
+                        None => {
+                            return Err(TyError::FieldOfNonStruct {
+                                field: f.clone(),
+                                found: t.clone(),
+                                span: *span,
+                            })
+                        }
+                    },
+                    TyKind::Meta(_) => self.undetermined(sub.span())?,
+                    _ => {
+                        return Err(TyError::FieldOfNonStruct {
+                            field: f.clone(),
+                            found: t.clone(),
+                            span: *span,
+                        })
+                    }
+                };
+                self.finish(ty, expected, *span)
+            }
+            Expr::Method(recv, m, args, span) => {
+                // a bare name may stand for a type (`Point.origin()`)
+                let bare: Option<&Name> = match &**recv {
+                    Expr::Ctor(n, a, _) if a.is_empty() => Some(n),
+                    Expr::Var(n, _) if ctx.lookup(n).is_none() => Some(n),
+                    _ => None,
+                };
+                if let Some(n) = bare {
+                    if self.is_type_param(&Ty::named(n.clone(), vec![])) {
+                        return Err(TyError::TypeParamCall {
+                            name: n.clone(),
+                            span: *span,
+                        });
+                    }
+                }
+                let named = match bare {
+                    Some(n) => self.type_receiver(n),
+                    None => None,
+                };
+                let on_type = named.is_some();
+                let recv_ty = match named {
+                    Some(t) => t,
+                    None => {
+                        let t = self.check_expr(recv, ctx, None)?;
+                        let t = self.resolve(&t);
+                        if let TyKind::Meta(_) = t.kind {
+                            // only code that never runs gets here without an error
+                            self.undetermined(recv.span())?;
+                            for a in args {
+                                self.check_expr(a, ctx, None)?;
+                            }
+                            let r = self.fresh_meta();
+                            return self.finish(r, expected, *span);
+                        }
+                        t
+                    }
+                };
+                let Some(found) = self.find_method(&recv_ty, m, args, ctx, *span)? else {
+                    // a field called like a method
+                    if let (false, TyKind::Named(n, _)) = (on_type, &recv_ty.kind) {
+                        if let Some((_, fields)) = self.struct_decl(n) {
+                            if fields.iter().any(|d| d.name == *m) {
+                                return Err(TyError::FieldNotMethod {
+                                    field: m.clone(),
+                                    ty: recv_ty.to_string(),
+                                    span: *span,
+                                });
+                            }
+                        }
+                    }
+                    return Err(TyError::NoSuchMethod {
+                        method: m.clone(),
+                        span: *span,
+                    });
+                };
+                if found.has_self && on_type {
+                    return Err(TyError::NoReceiver {
+                        method: m.clone(),
+                        span: *span,
+                    });
+                }
+                if !found.has_self && !on_type {
+                    return Err(TyError::NotAMethod {
+                        method: m.clone(),
+                        ty: found.ty.clone(),
+                        is_param: found.is_param,
+                        span: *span,
+                    });
+                }
+                let (ps, ret) = self.method_sig(&found, &recv_ty, m, *span)?;
+                if ps.len() != args.len() {
+                    return Err(TyError::ArityMismatch {
+                        callee: m.clone(),
+                        expected: ps.len(),
+                        found: args.len(),
+                        span: *span,
+                    });
+                }
+                for (a, p) in args.iter().zip(&ps) {
+                    self.check_expr(a, ctx, Some(p))?;
+                }
+                self.finish(ret, expected, *span)
+            }
         }
     }
 
@@ -876,9 +1066,16 @@ impl Checker {
             }
             Pattern::Ctor(name, ps, sp) => {
                 let Some((tname, g, fields)) = self.ctor_info(name) else {
-                    return Err(TyError::UnknownConstructor {
-                        name: name.clone(),
-                        span: *sp,
+                    return Err(if self.struct_decl(name).is_some() {
+                        TyError::NotAConstructor {
+                            name: name.clone(),
+                            span: *sp,
+                        }
+                    } else {
+                        TyError::UnknownConstructor {
+                            name: name.clone(),
+                            span: *sp,
+                        }
                     });
                 };
                 if ps.len() != fields.len() {
@@ -930,6 +1127,17 @@ impl Checker {
                 };
                 let (metas, map) = self.fresh_args(&g);
                 self.unify(&Ty::named(name.clone(), metas), ty, *sp)?;
+                let mut seen: Vec<&Name> = Vec::new();
+                for (f, q) in fps {
+                    if seen.contains(&f) {
+                        return Err(TyError::DuplicateField {
+                            field: f.clone(),
+                            span: q.span(),
+                        });
+                    }
+                    seen.push(f);
+                    // ... the existing NoSuchField lookup and check_pattern call, unchanged
+                }
                 for (f, q) in fps {
                     let Some(fd) = fields.iter().find(|d| &d.name == f) else {
                         return Err(TyError::NoSuchField {
@@ -1325,6 +1533,364 @@ mod helpers {
             TyKind::Fn(ps, r) => any(ps) || contains_ty(r, needle),
             _ => false,
         }
+    }
+}
+
+/// Provided helpers (Milestone M8): finding the method a call names, and
+/// the instantiation a struct literal needs. Paste this module at the end
+/// of the file, unchanged.
+mod objects {
+    use crate::ast::{Decl, Expr, Field, Generics, Method, Name, Sig, Span};
+    use crate::ast::{TraitRef, Ty, TyKind};
+    use crate::types::{builtin_conforms, head_key, Checker, Ctx, TyError};
+    use std::collections::HashMap;
+
+    type Res<T> = Result<T, TyError>;
+    type Subst = HashMap<Name, Ty>;
+    /// The `from` a `?` converts through, if one applies.
+    type Conversion = Option<Method>;
+
+    /// A method a call can run, as [`Checker::find_method`] found it.
+    pub struct Found {
+        /// whether the method takes `self`
+        pub has_self: bool,
+        /// the receiver as a `NotAMethod` error names it
+        pub ty: String,
+        /// whether it was found through a type parameter's bound
+        pub is_param: bool,
+        how: How,
+    }
+
+    enum How {
+        /// a method of an `impl`: its generics, the type it extends, and it
+        Impl(Box<(Generics, Ty, Method)>),
+        /// a trait's signature: a built-in conformance, or a bound
+        Sig(Sig),
+    }
+
+    impl Checker {
+        /// The generics and fields of the struct `name`, if it is one.
+        pub fn struct_decl(&self, name: &str) -> Option<(Generics, Vec<Field>)> {
+            match self.decl(name) {
+                Some(Decl::Struct(g, fields)) => Some((g.clone(), fields.clone())),
+                _ => None,
+            }
+        }
+
+        /// The type a bare name stands for as the receiver of an associated
+        /// call: a struct or `type` with fresh variables for its parameters,
+        /// or `Int`, `Bool`, `String`. `None` for any other name.
+        pub fn type_receiver(&mut self, name: &str) -> Option<Ty> {
+            match name {
+                "Int" => return Some(Ty::int()),
+                "Bool" => return Some(Ty::bool()),
+                "String" => return Some(Ty::str()),
+                _ => {}
+            }
+            let generics = match self.decl(name) {
+                Some(Decl::Struct(g, _)) | Some(Decl::Type(g, _)) => g.clone(),
+                _ => return None,
+            };
+            let map = self.fresh_for(&generics);
+            Some(Ty::named(name.to_string(), args_of(&generics, &map)))
+        }
+
+        /// A struct literal's type, with fresh variables for the struct's
+        /// parameters, its declared bounds required, and an expected type of
+        /// the same head unified in. Also returns the instantiation, to apply
+        /// to each field's declared type with `Ty::substitute`.
+        pub fn instantiate_struct(
+            &mut self,
+            name: &str,
+            generics: &Generics,
+            expected: Option<&Ty>,
+            span: Span,
+        ) -> Res<(Ty, Subst)> {
+            let map = self.fresh_for(generics);
+            self.require_bounds(generics, &map, span);
+            let ty = Ty::named(name.to_string(), args_of(generics, &map));
+            if let Some(want) = expected.map(|t| self.resolve(t)) {
+                if same_head(&ty, &want) {
+                    self.unify(&ty, &want, span)?;
+                }
+            }
+            Ok((ty, map))
+        }
+
+        /// The method `m` that a call on a receiver of type `recv` can run:
+        /// an `impl`'s method for the receiver's head, a built-in
+        /// conformance's, or the trait method a bounded type parameter
+        /// promises. Where several instances of a generic trait provide `m`,
+        /// the arguments choose, and the choice is recorded for the
+        /// evaluator. `None` when nothing provides `m`.
+        pub fn find_method(
+            &mut self,
+            recv: &Ty,
+            m: &str,
+            args: &[Expr],
+            ctx: &Ctx,
+            span: Span,
+        ) -> Res<Option<Found>> {
+            let mut cands = self.impl_methods(recv, m);
+            if cands.len() > 1 {
+                cands = self.choose_instance(cands, recv, m, args, ctx, span)?;
+            }
+            if let Some((generics, impl_ty, method)) = cands.into_iter().next() {
+                let ty = head_key(recv).unwrap_or_else(|| "T".to_string());
+                return Ok(Some(Found {
+                    has_self: method.has_self,
+                    ty,
+                    is_param: false,
+                    how: How::Impl(Box::new((generics, impl_ty, method))),
+                }));
+            }
+            if let Some(sig) = self.builtin_sig(recv, m) {
+                return Ok(Some(self.found_sig(sig, recv)));
+            }
+            if let Some(sig) = self.bound_sig(recv, m) {
+                return Ok(Some(self.found_sig(sig, recv)));
+            }
+            Ok(None)
+        }
+
+        /// The parameter types and the result type of a found method, with
+        /// `Self` read as `recv` and an `impl`'s parameters solved from
+        /// `recv`. An `impl` at another instance than `recv`'s is
+        /// `NoSuchMethod`; an `impl`'s own bounds are required at the call.
+        pub fn method_sig(
+            &mut self,
+            found: &Found,
+            recv: &Ty,
+            m: &str,
+            span: Span,
+        ) -> Res<(Vec<Ty>, Ty)> {
+            let (map, params, ret): (Subst, Vec<Ty>, Ty) = match &found.how {
+                How::Sig(sig) => {
+                    let ps = sig.params.iter().map(|p| p.ty.clone()).collect();
+                    (Subst::new(), ps, sig.ret.clone())
+                }
+                How::Impl(b) => {
+                    let (generics, impl_ty, method) = &**b;
+                    let map = self.fresh_for(generics);
+                    let impl_ty = impl_ty.substitute(&map).with_self(recv);
+                    let saved = self.metas.clone();
+                    if self.unify(&impl_ty, recv, span).is_err() {
+                        self.metas = saved;
+                        return Err(TyError::NoSuchMethod {
+                            method: m.to_string(),
+                            span,
+                        });
+                    }
+                    self.require_bounds(generics, &map, span);
+                    let ps = method.params.iter().map(|p| p.ty.clone()).collect();
+                    (map, ps, method.ret.clone())
+                }
+            };
+            let inst = |t: &Ty| t.substitute(&map).with_self(recv);
+            Ok((params.iter().map(inst).collect(), inst(&ret)))
+        }
+
+        /// The `from` of the `impl From<src> for tgt` that converts a `?`'s
+        /// error type `src` into the function's `tgt`, with the impl's own
+        /// bounds required. Always `None` before M8, where the two error
+        /// types must agree.
+        pub fn find_from(&mut self, src: &Ty, tgt: &Ty, span: Span) -> Conversion {
+            if !cfg!(feature = "m8") {
+                return None;
+            }
+            let impls = self.program().impls.clone();
+            for imp in &impls {
+                let Some(tr) = &imp.trait_ else { continue };
+                if tr.name != "From" || tr.args.len() != 1 {
+                    continue;
+                }
+                let saved = self.metas.clone();
+                let map = self.fresh_for(&imp.generics);
+                let covers = self.unify(&imp.ty.substitute(&map), tgt, span).is_ok()
+                    && self.unify(&tr.args[0].substitute(&map), src, span).is_ok();
+                if !covers {
+                    self.metas = saved;
+                    continue;
+                }
+                self.require_bounds(&imp.generics, &map, span);
+                return imp.methods.iter().find(|m| m.name == "from").cloned();
+            }
+            None
+        }
+
+        /// Every `impl` method named `m` for the receiver's head.
+        fn impl_methods(&self, recv: &Ty, m: &str) -> Vec<(Generics, Ty, Method)> {
+            let Some(key) = head_key(recv) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for imp in &self.program().impls {
+                if head_key(&imp.ty).as_deref() != Some(key.as_str()) {
+                    continue;
+                }
+                if let Some(meth) = imp.methods.iter().find(|x| x.name == m) {
+                    out.push((imp.generics.clone(), imp.ty.clone(), meth.clone()));
+                }
+            }
+            out
+        }
+
+        /// Of several instances' methods, the one the arguments fit, recorded
+        /// at the call; none fitting keeps the first, for its argument check
+        /// to report. A lambda fits any function type of its arity.
+        fn choose_instance(
+            &mut self,
+            candidates: Vec<(Generics, Ty, Method)>,
+            recv: &Ty,
+            m: &str,
+            args: &[Expr],
+            ctx: &Ctx,
+            span: Span,
+        ) -> Res<Vec<(Generics, Ty, Method)>> {
+            let mut atys: Vec<Result<Ty, usize>> = Vec::with_capacity(args.len());
+            for a in args {
+                atys.push(match a {
+                    Expr::Lambda(ps, _, _) => Err(ps.len()),
+                    _ => Ok(self.check_expr(a, ctx, None)?),
+                });
+            }
+            let mut fits = Vec::new();
+            for c in &candidates {
+                let saved = self.metas.clone();
+                let ok = self.fits(c, recv, &atys, span);
+                self.metas = saved;
+                if ok {
+                    fits.push(c.clone());
+                }
+            }
+            match fits.len() {
+                0 => Ok(candidates.into_iter().take(1).collect()),
+                1 => {
+                    self.record_conversion(span, fits[0].2.clone());
+                    Ok(fits)
+                }
+                _ => Err(TyError::AmbiguousMethod {
+                    method: m.to_string(),
+                    span,
+                }),
+            }
+        }
+
+        /// Whether a candidate's signature fits the receiver and arguments.
+        fn fits(
+            &mut self,
+            c: &(Generics, Ty, Method),
+            recv: &Ty,
+            atys: &[Result<Ty, usize>],
+            span: Span,
+        ) -> bool {
+            let map = self.fresh_for(&c.0);
+            let inst = |t: &Ty| t.substitute(&map).with_self(recv);
+            if self.unify(&inst(&c.1), recv, span).is_err() {
+                return false;
+            }
+            if c.2.params.len() != atys.len() {
+                return false;
+            }
+            for (p, t) in c.2.params.iter().zip(atys) {
+                let pty = self.resolve(&inst(&p.ty));
+                let ok = match t {
+                    Ok(t) => self.unify(&pty, t, span).is_ok(),
+                    Err(arity) => match &pty.kind {
+                        TyKind::Fn(ps, _) => ps.len() == *arity,
+                        TyKind::Meta(_) => true,
+                        _ => false,
+                    },
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        }
+
+        /// The signature of `m` in a trait the receiver's built-in type
+        /// conforms to (`1.cmp(2)`).
+        fn builtin_sig(&self, recv: &Ty, m: &str) -> Option<Sig> {
+            let key = head_key(recv)?;
+            for (name, decl) in &self.program().decls {
+                let Decl::Trait(_, sigs) = decl else { continue };
+                if !builtin_conforms(name, Some(&key)) {
+                    continue;
+                }
+                if let Some(sig) = sigs.iter().find(|s| s.name == m) {
+                    return Some(sig.clone());
+                }
+            }
+            None
+        }
+
+        /// The signature of `m` in the bound of a type parameter `recv`,
+        /// with the trait's own parameters read as the bound's arguments.
+        fn bound_sig(&self, recv: &Ty, m: &str) -> Option<Sig> {
+            let TyKind::Named(tvar, _) = &recv.kind else {
+                return None;
+            };
+            let bound: TraitRef = self.bound_of(tvar)?.clone();
+            let Some(Decl::Trait(tg, sigs)) = self.decl(&bound.name) else {
+                return None;
+            };
+            let sig = sigs.iter().find(|s| s.name == m)?;
+            let names = tg.params.iter().map(|p| p.name.clone());
+            let map: Subst = names.zip(bound.args.iter().cloned()).collect();
+            let mut sig = sig.clone();
+            for p in &mut sig.params {
+                p.ty = p.ty.substitute(&map);
+            }
+            sig.ret = sig.ret.substitute(&map);
+            Some(sig)
+        }
+
+        fn found_sig(&self, sig: Sig, recv: &Ty) -> Found {
+            Found {
+                has_self: sig.has_self,
+                ty: recv.to_string(),
+                is_param: self.is_type_param(recv),
+                how: How::Sig(sig),
+            }
+        }
+
+        /// A fresh variable for each of a declaration's type parameters.
+        fn fresh_for(&mut self, generics: &Generics) -> Subst {
+            let names = generics.params.iter().map(|p| p.name.clone());
+            names.map(|n| (n, self.fresh_meta())).collect()
+        }
+
+        /// The bounds a declaration's parameters carry, required of `map`.
+        fn require_bounds(&mut self, generics: &Generics, map: &Subst, span: Span) {
+            for tp in &generics.params {
+                if let Some(bound) = &tp.bound {
+                    let tr = TraitRef {
+                        name: bound.name.clone(),
+                        args: bound.args.iter().map(|a| a.substitute(map)).collect(),
+                        span: bound.span,
+                    };
+                    self.require_trait(tr, map[&tp.name].clone(), span);
+                }
+            }
+        }
+    }
+
+    /// Whether two types are applications of one named type.
+    fn same_head(a: &Ty, b: &Ty) -> bool {
+        match (&a.kind, &b.kind) {
+            (TyKind::Named(x, _), TyKind::Named(y, _)) => x == y,
+            _ => false,
+        }
+    }
+
+    /// The type arguments of an instantiation, in declaration order.
+    fn args_of(generics: &Generics, map: &Subst) -> Vec<Ty> {
+        generics
+            .params
+            .iter()
+            .map(|p| map[&p.name].clone())
+            .collect()
     }
 }
 
